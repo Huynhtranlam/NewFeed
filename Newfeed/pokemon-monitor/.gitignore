@@ -1,0 +1,10 @@
+.env
+chrome-profile/
+state/
+*.log
+__pycache__/
+*.pyc
+.venv/
+venv/
+last_screenshot.png
+last_view.png

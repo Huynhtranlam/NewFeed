@@ -1,0 +1,4 @@
+patchright==1.59.1
+playwright==1.48.0
+python-dotenv==1.0.1
+requests==2.32.3

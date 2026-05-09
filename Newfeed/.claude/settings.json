@@ -1,0 +1,12 @@
+{
+  "permissions": {
+    "allow": [
+      "Bash(ls \"/c/Users/Admin/AppData/Local/Google/Chrome/User Data\" 2>/dev/null | head -30 && echo \"---\" && ls \"/c/Users/Admin/AppData/Local/Google/Chrome/User Data/Profile 1\" 2>/dev/null | head -10)",
+      "Read(//c/Users/Admin/AppData/Local/Google/Chrome/User Data/**)",
+      "Read(//c/Users/Admin/AppData/Local/Google/Chrome/User Data/Profile 1/**)",
+      "Bash(.venv/Scripts/python.exe test_telegram.py)",
+      "Bash(.venv/Scripts/python.exe -c \"import monitor; print\\('OK: monitor imports cleanly'\\)\")",
+      "Bash(.venv/Scripts/python.exe monitor.py)"
+    ]
+  }
+}
