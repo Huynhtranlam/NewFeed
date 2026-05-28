@@ -36,6 +36,22 @@ REPEAT_NOTIFY_SECS = float(os.getenv("REPEAT_NOTIFY_MINUTES", "5")) * 60
 BLOCK_BACKOFF_MIN = float(os.getenv("BLOCK_BACKOFF_MIN_MINUTES", "20"))
 BLOCK_BACKOFF_MAX = float(os.getenv("BLOCK_BACKOFF_MAX_MINUTES", "40"))
 
+# How long the script will wait for the user to solve a CAPTCHA after being
+# alerted via Telegram. Default is generous (4 hours) — Chrome stays open the
+# whole time, so the user can come back later and click. On timeout, the script
+# does NOT navigate away from the captcha page (preserving the session); it just
+# stops re-notifying.
+CAPTCHA_WAIT_MIN = float(os.getenv("CAPTCHA_WAIT_MINUTES", "240"))
+# How often to re-check whether the user has finished solving the CAPTCHA.
+CAPTCHA_POLL_SECS = float(os.getenv("CAPTCHA_POLL_SECONDS", "8"))
+# How often (minutes) to re-ping Telegram while still waiting for the user.
+CAPTCHA_REMIND_MIN = float(os.getenv("CAPTCHA_REMIND_MINUTES", "5"))
+# Best-effort auto-click on the Imperva "Additional security check" checkbox.
+# Often fails (Imperva analyzes mouse trajectory + fingerprint), but worth one try
+# before bothering the user. If the click does not clear the page, we fall back to
+# the normal Telegram-and-wait flow.
+AUTO_CLICK_IMPERVA = os.getenv("AUTO_CLICK_IMPERVA_CHECKBOX", "true").strip().lower() in ("1", "true", "yes")
+
 CHROME_USER_DATA_SOURCE = os.getenv(
     "CHROME_USER_DATA_SOURCE",
     r"C:\Users\Admin\AppData\Local\Google\Chrome\User Data",
@@ -195,7 +211,9 @@ BLOCK_KEYWORDS_RAW = [
     "var dd={",
     "datadome",
     "dd-captcha-",
-    # English variants (Imperva, Cloudflare, generic)
+    # English variants (Imperva, Cloudflare, generic) — HARD blocks only.
+    # NOTE: do NOT add "additional security check" here — that one is the
+    # SOLVABLE Imperva checkbox, handled separately in IMPERVA_CAPTCHA_KEYWORDS.
     "access denied",
     "access has been temporarily restricted",
     "your access to this site has been limited",
@@ -206,9 +224,20 @@ BLOCK_KEYWORDS_RAW = [
     "tại sao bị chặn này",
     "có một robot trên cùng mạng",
     "duyệt và nhấp chuột nhanh hơn nhiều",
-    # Imperva brand markers
-    "imperva",
-    "incapsula",
+]
+
+
+# Markers for the SOLVABLE Imperva "Additional security check" page (the one
+# with the checkbox the user can click). Keep separate from BLOCK_KEYWORDS so
+# this page is treated as a captcha, not a hard block.
+IMPERVA_CAPTCHA_KEYWORDS_RAW = [
+    "additional security check is required",
+    "just click the checkbox above",
+    "why am i seeing this page",
+    # Vietnamese variants (Imperva localizes per visitor IP)
+    "yêu cầu kiểm tra bảo mật bổ sung",
+    "nhấp vào hộp kiểm",
+    "tại sao tôi nhìn thấy trang này",
 ]
 
 QUEUE_KEYWORDS_RAW = QUEUE_KEYWORDS  # already plain ASCII
@@ -223,6 +252,7 @@ def _norm(s: str) -> str:
 
 BLOCK_KEYWORDS = [_norm(k) for k in BLOCK_KEYWORDS_RAW]
 QUEUE_KEYWORDS_NORM = [_norm(k) for k in QUEUE_KEYWORDS]
+IMPERVA_CAPTCHA_KEYWORDS = [_norm(k) for k in IMPERVA_CAPTCHA_KEYWORDS_RAW]
 
 
 _GET_TEXT_JS = """
@@ -270,10 +300,119 @@ def is_queue_page(page) -> bool:
         return False
 
 
+def _has_captcha_iframe(page) -> bool:
+    """DataDome serves the SOLVABLE slider/puzzle captcha via an iframe from
+    captcha-delivery.com / geo.captcha-delivery.com. This is the case where the
+    user can manually solve it in the visible Chrome window."""
+    try:
+        return bool(page.evaluate("""() => {
+            const re = /captcha-delivery\\.com|geo\\.captcha/i;
+            for (const f of document.querySelectorAll('iframe')) {
+                const src = (f.getAttribute('src') || '') + ' ' + (f.getAttribute('data-src') || '');
+                if (re.test(src)) return true;
+            }
+            return false;
+        }"""))
+    except Exception:
+        return False
+
+
+def _has_imperva_captcha(page) -> bool:
+    """SOLVABLE Imperva 'Additional security check' page (the one with the
+    checkbox the user clicks to pass). Pokemon Center falls back to this when
+    Imperva is in front instead of DataDome. The user must click the checkbox
+    before the queue / store will let them in."""
+    try:
+        body = _get_body_text(page)
+        if not body:
+            return False
+        if not any(k in body for k in IMPERVA_CAPTCHA_KEYWORDS):
+            return False
+        # Confirm it's actually an Imperva page (brand text or iframe), so we
+        # don't false-positive on a marketing page that happens to mention
+        # "security check".
+        if "imperva" in body or "incapsula" in body:
+            return True
+        try:
+            has_imperva_frame = bool(page.evaluate("""() => {
+                const re = /imperva|incapsula|hcaptcha\\.com|recaptcha/i;
+                for (const f of document.querySelectorAll('iframe')) {
+                    const src = (f.getAttribute('src') || '') + ' ' + (f.getAttribute('data-src') || '');
+                    if (re.test(src)) return true;
+                }
+                return false;
+            }"""))
+        except Exception:
+            has_imperva_frame = False
+        return has_imperva_frame
+    except Exception:
+        return False
+
+
+def _try_click_imperva_checkbox(page) -> bool:
+    """Best-effort: try to find and click the Imperva 'I'm not a robot' checkbox
+    using realistic mouse motion. Returns True if a click was issued (not that
+    it passed — caller must re-check the page state). Imperva analyzes mouse
+    trajectory + fingerprint, so this often fails; we still try because cost
+    is low and the alternative is bothering the user."""
+    candidates_js = """() => {
+        const out = [];
+        // 1) hCaptcha checkbox (Imperva commonly embeds this)
+        for (const f of document.querySelectorAll('iframe')) {
+            const src = f.getAttribute('src') || '';
+            if (/hcaptcha\\.com|recaptcha/i.test(src)) {
+                const r = f.getBoundingClientRect();
+                if (r.width > 10 && r.height > 10) {
+                    out.push({x: r.left + Math.min(40, r.width/2),
+                              y: r.top + r.height/2, kind: 'iframe'});
+                }
+            }
+        }
+        // 2) Native checkbox / role=checkbox in main document
+        const sels = ['input[type=checkbox]', '[role=checkbox]', '#captcha-checkbox',
+                      'div.captcha-checkbox', 'div[data-testid*=captcha]'];
+        for (const sel of sels) {
+            for (const el of document.querySelectorAll(sel)) {
+                const r = el.getBoundingClientRect();
+                if (r.width > 8 && r.height > 8 && r.top >= 0 && r.left >= 0) {
+                    out.push({x: r.left + r.width/2, y: r.top + r.height/2, kind: sel});
+                }
+            }
+        }
+        return out;
+    }"""
+    try:
+        targets = page.evaluate(candidates_js) or []
+    except Exception as e:
+        log.debug(f"imperva checkbox locate failed: {e}")
+        return False
+    if not targets:
+        log.info("No Imperva checkbox candidate found in DOM.")
+        return False
+
+    target = targets[0]
+    tx, ty = float(target["x"]), float(target["y"])
+    log.info(f"Attempting best-effort Imperva checkbox click at ({tx:.0f},{ty:.0f}) kind={target['kind']!r}")
+
+    try:
+        vp = page.viewport_size or {"width": 1280, "height": 800}
+        # Start the mouse from somewhere plausible (current pos is unknown, so pick a corner)
+        sx = random.randint(40, max(41, vp["width"] - 40))
+        sy = random.randint(40, max(41, vp["height"] - 40))
+        for x, y in _bezier_points(sx, sy, tx, ty, jitter=60, steps=random.randint(28, 48)):
+            page.mouse.move(x, y)
+            time.sleep(random.uniform(0.008, 0.030))
+        time.sleep(random.uniform(0.25, 0.55))  # hover before click, like a human
+        page.mouse.click(tx, ty, delay=random.randint(60, 140))
+        return True
+    except Exception as e:
+        log.warning(f"imperva checkbox click failed: {e}")
+        return False
+
+
 def _has_block_iframe(page) -> bool:
-    """DataDome and similar render the user-facing block UI inside a cross-origin
-    iframe (geo.captcha-delivery.com, captcha.datadome.co, etc.). We can't read
-    the iframe content, but we CAN read the iframe src attribute."""
+    """Any anti-bot iframe (DataDome captcha OR Imperva/Incapsula block).
+    Used by hard-block detection — captcha is a strict subset of this."""
     try:
         return bool(page.evaluate("""() => {
             const re = /datadome|captcha-delivery|geo\\.captcha|incapsula|imperva/i;
@@ -287,12 +426,41 @@ def _has_block_iframe(page) -> bool:
         return False
 
 
+def captcha_kind(page) -> str:
+    """Returns 'datadome', 'imperva', or '' (none). Lets the caller customize
+    the Telegram message and pick a click strategy."""
+    if _has_captcha_iframe(page):
+        return "datadome"
+    if _has_imperva_captcha(page):
+        return "imperva"
+    return ""
+
+
+def is_captcha_page(page) -> bool:
+    """True when a SOLVABLE captcha is presented to the user (DataDome slider
+    OR Imperva 'Additional security check' checkbox).
+    The main loop treats this differently from a hard block: it alerts via
+    Telegram and waits for the user to solve it in the visible Chrome window."""
+    return bool(captcha_kind(page))
+
+
 def is_blocked_page(page) -> bool:
+    """Hard block (no solvable UI). Mutually exclusive with is_captcha_page —
+    if there is a captcha iframe / checkbox, the user can act, so don't treat
+    it as a block."""
     try:
+        # If a solvable captcha is up, let the captcha branch handle it.
+        if _has_captcha_iframe(page) or _has_imperva_captcha(page):
+            return False
         body = _get_body_text(page)
         if body and any(k in body for k in BLOCK_KEYWORDS):
             return True
-        # Cross-origin iframe rendered by DataDome / Imperva.
+        # Imperva brand markers alone (without the solvable-checkbox copy) =
+        # hard block page. Check after the captcha-shortcut above so we don't
+        # mis-flag the solvable Imperva page.
+        if body and ("imperva" in body or "incapsula" in body):
+            return True
+        # Cross-origin iframe rendered by Imperva / DataDome block UI (non-captcha).
         if _has_block_iframe(page):
             return True
         # Heuristic: real pokemoncenter pages set a real <title>. The block page
@@ -311,6 +479,120 @@ def is_blocked_page(page) -> bool:
         return False
     except Exception:
         return False
+
+
+def wait_for_user_to_solve_captcha(page, notifier) -> str:
+    """Alert the user via Telegram and poll the page until the captcha is
+    gone (= user solved it) or CAPTCHA_WAIT_MIN expires.
+
+    For Imperva (clickable checkbox), optionally attempt one best-effort
+    auto-click before asking the user. DataDome slider/puzzle is always
+    forwarded to the user (no reliable auto-solve).
+
+    Returns:
+      'solved'  - captcha gone AND page is normal content
+      'block'   - captcha gone but page is now a hard-block (rare)
+      'timeout' - captcha still up after CAPTCHA_WAIT_MIN minutes
+    """
+    kind = captcha_kind(page) or "unknown"
+
+    # 1) Best-effort auto-click for Imperva checkbox (cheap, often fails).
+    if kind == "imperva" and AUTO_CLICK_IMPERVA:
+        log.info("Imperva captcha detected — attempting one best-effort auto-click before notifying user.")
+        clicked = _try_click_imperva_checkbox(page)
+        if clicked:
+            # Give Imperva a few seconds to verify and redirect.
+            for _ in range(10):
+                time.sleep(1.0)
+                try:
+                    new_kind = captcha_kind(page)
+                except Exception:
+                    new_kind = "imperva"
+                if not new_kind:
+                    break
+            if not captcha_kind(page):
+                if is_blocked_page(page):
+                    log.warning("Auto-click cleared captcha but page is now hard-blocked.")
+                    return "block"
+                log.info("Auto-click appears to have passed Imperva captcha!")
+                try:
+                    notifier.send_text("Imperva captcha auto-clicked successfully. Resuming.")
+                except Exception:
+                    pass
+                return "solved"
+            log.info("Auto-click did not pass Imperva — falling back to user.")
+
+    # 2) Notify user with a kind-specific message.
+    if kind == "imperva":
+        caption = (
+            "<b>Imperva CAPTCHA detected (checkbox)!</b>\n"
+            "Switch to the Chrome window and click the 'I'm not a robot' checkbox.\n"
+            "Pokemon Center will not let us into the queue until this passes.\n"
+            f"Script will wait up to {CAPTCHA_WAIT_MIN:.0f} min."
+        )
+        fallback_text = (
+            f"Imperva CAPTCHA detected. Click the checkbox in the Chrome window "
+            f"within {CAPTCHA_WAIT_MIN:.0f} min."
+        )
+    else:
+        caption = (
+            "<b>DataDome CAPTCHA detected!</b>\n"
+            "Switch to the Chrome window and solve the slider/puzzle.\n"
+            f"Script will wait up to {CAPTCHA_WAIT_MIN:.0f} min and resume "
+            "automatically once solved."
+        )
+        fallback_text = (
+            f"DataDome CAPTCHA detected. Solve it in the Chrome window within "
+            f"{CAPTCHA_WAIT_MIN:.0f} min."
+        )
+    try:
+        page.screenshot(path=str(SCREENSHOT_PATH))
+        notifier.send_photo(str(SCREENSHOT_PATH), caption=caption)
+    except Exception as e:
+        log.warning(f"captcha-notify screenshot/send failed: {e}")
+        try:
+            notifier.send_text(fallback_text)
+        except Exception:
+            pass
+
+    # 3) Poll until solved / timeout. Re-ping Telegram every CAPTCHA_REMIND_MIN
+    # so the user gets a fresh reminder if they walked away from the PC.
+    deadline = time.time() + CAPTCHA_WAIT_MIN * 60
+    remind_interval = CAPTCHA_REMIND_MIN * 60
+    last_progress_log = 0.0
+    last_remind = time.time()
+    while time.time() < deadline:
+        time.sleep(CAPTCHA_POLL_SECS)
+        try:
+            if is_captcha_page(page):
+                now = time.time()
+                if (now - last_progress_log) > 30:
+                    remaining = (deadline - now) / 60
+                    log.info(f"Waiting for user to solve {kind} CAPTCHA... {remaining:.1f} min remaining.")
+                    last_progress_log = now
+                if (now - last_remind) > remind_interval:
+                    last_remind = now
+                    try:
+                        page.screenshot(path=str(SCREENSHOT_PATH))
+                        notifier.send_photo(
+                            str(SCREENSHOT_PATH),
+                            caption=(
+                                f"<b>Still waiting on {kind} CAPTCHA</b>\n"
+                                f"Chrome window is open — click to solve.\n"
+                                f"{(deadline - now)/60:.0f} min left before script stops re-notifying."
+                            ),
+                        )
+                    except Exception:
+                        notifier.send_text(f"Still waiting on {kind} CAPTCHA. Click in the Chrome window.")
+                continue
+            # Captcha is gone.
+            if is_blocked_page(page):
+                return "block"
+            return "solved"
+        except Exception as e:
+            log.debug(f"captcha poll error: {e}")
+            continue
+    return "timeout"
 
 
 SESSION_DOMAINS = (
@@ -625,7 +907,7 @@ def main():
                         pass
                     # If we just successfully passed DataDome, hand the verified
                     # session to the HTTP poller for fast restock checks.
-                    if not is_blocked_page(page) and not is_queue_page(page):
+                    if not is_blocked_page(page) and not is_queue_page(page) and not is_captcha_page(page):
                         dump_session(context, page)
                     human_idle(page, 5, 10)
 
@@ -641,6 +923,37 @@ def main():
                     except Exception as e:
                         log.warning(f"Refresh reload failed: {e}")
 
+                # CAPTCHA: user can solve it. Alert Telegram and wait.
+                if is_captcha_page(page):
+                    log.warning("DataDome CAPTCHA detected -> asking user via Telegram.")
+                    result = wait_for_user_to_solve_captcha(page, notifier)
+                    if result == "solved":
+                        log.info("CAPTCHA solved by user. Resuming.")
+                        notifier.send_text("CAPTCHA solved. Monitor resuming normal cycle.")
+                        log_page_state(page, tag="after-captcha-solved")
+                        try:
+                            page.screenshot(path=str(ROOT / "last_view.png"), full_page=False)
+                        except Exception:
+                            pass
+                        dump_session(context, page)
+                        last_block_notify = 0.0  # reset so next real block re-notifies
+                        continue
+                    if result == "block":
+                        log.warning("CAPTCHA gone but page is hard-blocked. Falling through to backoff.")
+                        # Fall through to the hard-block branch below.
+                    else:  # timeout
+                        # DO NOT navigate away — that would destroy the captcha page
+                        # the user might still come click. Just stop re-notifying and
+                        # idle. Next loop iteration re-checks is_captcha_page; if it's
+                        # still up, we'll resume waiting silently.
+                        notifier.send_text(
+                            f"Stopped re-notifying after {CAPTCHA_WAIT_MIN:.0f} min. "
+                            "Chrome stays open — click the captcha anytime and the script will pick up."
+                        )
+                        log.warning("CAPTCHA wait timed out. Keeping page open, idling 60s before recheck.")
+                        time.sleep(60)
+                        continue
+
                 if is_blocked_page(page):
                     now = time.time()
                     if (now - last_block_notify) > REPEAT_NOTIFY_SECS:
@@ -649,7 +962,7 @@ def main():
                             notifier.send_photo(
                                 str(SCREENSHOT_PATH),
                                 caption=(
-                                    "<b>BLOCKED by site</b>\n"
+                                    "<b>BLOCKED by site (hard block, no captcha)</b>\n"
                                     f"Backing off {BLOCK_BACKOFF_MIN:.0f}-{BLOCK_BACKOFF_MAX:.0f} min."
                                 ),
                             )
@@ -721,7 +1034,7 @@ def main():
                     pass
                 # Re-dump session after each successful reload so the poller's
                 # cookies stay fresh.
-                if not is_blocked_page(page) and not is_queue_page(page):
+                if not is_blocked_page(page) and not is_queue_page(page) and not is_captcha_page(page):
                     dump_session(context, page)
 
             except KeyboardInterrupt:

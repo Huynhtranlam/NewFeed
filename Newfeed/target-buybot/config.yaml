@@ -1,0 +1,39 @@
+# Config cho stock_monitor.py (Telegram restock alerts only — NO purchasing).
+
+# Danh sach URL san pham Target can canh restock.
+# Co the la URL day du hoac chi rieng TCIN. Bot tu tach TCIN tu URL (.../A-12345678).
+# Vi du:
+# watch_urls:
+#   - https://www.target.com/p/pokemon-tcg-scarlet-violet-151-elite-trainer-box/-/A-89099514
+#   - https://www.target.com/p/pokemon-tcg-paldea-evolved-booster-box/-/A-88897484
+watch_urls:
+  - https://www.target.com/p/tempo/-/A-91600215
+  - https://www.target.com/p/pok--233-mon-trading-card-game--mega-evolution-chaos-rising-booster-bundle/-/A-95298172
+  - https://www.target.com/p/pok--233-mon-trading-card-game--mega-evolution-chaos-rising-elite-trainer-box/-/A-95267143
+  - https://www.target.com/p/tempo/-/A-93954446
+  - https://www.target.com/p/tempo/-/A-94300067
+  - https://www.target.com/p/tempo/-/A-1011206804
+  - https://www.target.com/p/tempo/-/A-95120834
+  - https://www.target.com/p/pok-233-mon-trading-card-game-first-partner-illustration-collection-series-1/-/A-95225595#lnk=sametab
+  - https://www.target.com/p/tempo/-/A-95093989
+  - https://www.target.com/p/tempo/-/A-95173525
+  - https://www.target.com/p/tempo/-/A-95082118
+# Alternative: list TCIN truc tiep neu khong co URL day du.
+# watch_tcins:
+#   - "89099514"
+#   - "88897484"
+watch_tcins: []
+
+# ===== Legacy buy-bot config (KHONG dung boi stock_monitor.py) =====
+# Cac field duoi day chi xai cho main.py (con buy-bot cu). Giu lai de tham chieu.
+tcin_whitelist: []
+required_keywords:
+  - pokemon
+blocked_keywords:
+  - "out of stock"
+  - "sold out"
+  - "preorder"
+  - "delayed"
+max_price_usd: 200
+quantity: 1
+fulfillment: ship

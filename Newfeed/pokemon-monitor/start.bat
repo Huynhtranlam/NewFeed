@@ -14,6 +14,5 @@ if not exist ".env" (
     exit /b 1
 )
 
-call .venv\Scripts\activate.bat
-python monitor.py
+.venv\Scripts\python.exe monitor.py
 pause

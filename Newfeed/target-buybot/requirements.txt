@@ -1,0 +1,6 @@
+patchright==1.59.1
+python-dotenv==1.0.1
+requests==2.32.3
+curl_cffi==0.15.0
+discord.py-self==2.0.1
+PyYAML==6.0.2

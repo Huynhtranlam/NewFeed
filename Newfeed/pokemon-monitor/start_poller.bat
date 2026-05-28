@@ -14,6 +14,5 @@ if not exist ".env" (
     exit /b 1
 )
 
-call .venv\Scripts\activate.bat
-python http_poller.py
+.venv\Scripts\python.exe http_poller.py
 pause

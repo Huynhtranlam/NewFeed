@@ -1,0 +1,17 @@
+# Config cho stock_monitor.py (Best Buy restock notifier — official API).
+
+# Danh sach URL san pham Best Buy can canh restock.
+# URL co dang: https://www.bestbuy.com/site/<slug>/<SKU>.p?skuId=<SKU>
+# Bot tu tach SKU tu URL.
+#
+# Vi du:
+# watch_urls:
+#   - https://www.bestbuy.com/site/pokemon-tcg-scarlet-violet-151-elite-trainer-box/6557837.p?skuId=6557837
+#   - https://www.bestbuy.com/site/playstation-5-slim-disc-edition/6418599.p?skuId=6418599
+watch_urls: []
+
+# Alternative: list SKU truc tiep neu khong co URL day du.
+# watch_skus:
+#   - "6418599"
+#   - "6557837"
+watch_skus: []
